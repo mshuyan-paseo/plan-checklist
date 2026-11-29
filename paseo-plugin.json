@@ -1,0 +1,5 @@
+{
+  "id": "plan-checklist", "name": "执行计划",
+  "description": "展示会话专属执行计划清单；既提供官方内置计划工具，也兼容外部计划技能通知。",
+  "requirements": {"paseo": ">=0.17.3"}
+}
