@@ -1,11 +1,31 @@
+import * as fs from "node:fs";
 import { mkdtemp, mkdir, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NotificationInbox } from "../server/inbox";
-import { atomicJson, NotificationService } from "../server/notifications";
-import type { Api } from "../server/runtime";
+import { atomicJson, NotificationService, type Api } from "../server/notifications";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, watch: vi.fn(actual.watch) };
+});
+
+async function apiFor(cwd: string): Promise<Api> {
+  return { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd, workspaceId: "w", archivedAt: null } }) }) } } as unknown as Api;
+}
+async function registerPlan(project: string, agentId: string) {
+  const path = join(project, "task_plan.md");
+  const identity = { version: 1, agentId, planId: randomUUID(), path, createdAt: Date.now() };
+  await writeFile(path, "- [ ] 待办");
+  await atomicJson(`${path}.paseo-plan.json`, identity);
+  return identity;
+}
+async function receipt(root: string, requestId: string) {
+  try { return JSON.parse(await readFile(join(root, "receipts", `${requestId}.json`), "utf8")) as { ok: boolean }; }
+  catch { return undefined; }
+}
 
 async function enqueueInbox(
   root: string,
@@ -210,6 +230,47 @@ describe("skill notification transport", () => {
     } finally {
       await inbox.dispose();
       await service.dispose();
+    }
+  });
+
+  it("delivers a notification the skill writes while the plugin is idle, then stops watching when disposed", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plan-inbox-watch-"));
+    const project = join(root, "project"); await mkdir(project);
+    const service = new NotificationService(join(root, "ledger.json"), await apiFor(project));
+    const inbox = new NotificationInbox(root, service);
+    await inbox.start();
+    const identity = await registerPlan(project, "a");
+    try {
+      const first = randomUUID();
+      await enqueueInbox(root, { ...identity, event: "start", requestId: first });
+      await expect.poll(() => receipt(root, first), { timeout: 4000 }).toMatchObject({ ok: true, visible: true });
+    } finally {
+      await inbox.dispose();
+      await service.dispose();
+    }
+    // Nothing watches the directory any more, so a later notification waits for the next start.
+    const late = randomUUID();
+    await enqueueInbox(root, { ...identity, event: "complete", requestId: late });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(await receipt(root, late)).toBeUndefined();
+  });
+
+  it("falls back to a slow scan where the directory cannot be watched", async () => {
+    vi.mocked(fs.watch).mockImplementationOnce(() => { throw new Error("EPERM: operation not permitted, watch"); });
+    const root = await mkdtemp(join(tmpdir(), "plan-inbox-fallback-"));
+    const project = join(root, "project"); await mkdir(project);
+    const service = new NotificationService(join(root, "ledger.json"), await apiFor(project));
+    const inbox = new NotificationInbox(root, service);
+    const identity = await registerPlan(project, "a");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await inbox.start();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("定时扫描"), expect.stringContaining("EPERM"));
+      const requestId = randomUUID();
+      await enqueueInbox(root, { ...identity, event: "start", requestId });
+      await expect.poll(() => receipt(root, requestId), { timeout: 4000 }).toMatchObject({ ok: true });
+    } finally {
+      await inbox.dispose(); await service.dispose(); error.mockRestore();
     }
   });
 });

@@ -1,7 +1,6 @@
 export type Status = "pending" | "in_progress" | "completed";
 export interface Task { id: string; text: string; status: Status; depth: number; group?: string }
 export interface Plan { title: string; tasks: Task[] }
-export interface NativeTask { id?: string; text: string; completed: boolean; status?: Status }
 function parseStatus(value: string): Status | undefined {
   const text = value.replace(/[*`]/g, "").trim().toLowerCase();
   if (/^(?:complete(?:d)?|done|已完成|完成)(?:$|[\s（(])/.test(text) || text.startsWith("✅")) return "completed";
@@ -84,15 +83,6 @@ export function parseMarkdownPlan(text: string, path: string): Plan {
     return { title, tasks: combined };
   }
   return { title, tasks };
-}
-export function nativePlan(items: NativeTask[]): Plan {
-  return {
-    title: "执行计划",
-    tasks: items.map((item, index) => ({
-      id: item.id ?? `native:${index}`, text: item.text,
-      status: item.status ?? (item.completed ? "completed" : "pending"), depth: 0,
-    })),
-  };
 }
 export function progress(tasks: Task[]) {
   return { completed: tasks.filter(task => task.status === "completed").length, total: tasks.length };

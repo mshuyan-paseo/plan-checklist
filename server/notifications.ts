@@ -1,10 +1,15 @@
 import { mkdir, readFile, rename, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { cardSchema, identitySchema, notificationSchema, type Card, type Notification, type PlanView } from "../shared/contracts";
 import { readPlan, watchPlan } from "./files";
-import type { Api } from "./runtime";
+
+/** The daemon API a handler receives. The plugin keeps the first one it is given. */
+export type Api = PluginHandlerContext["paseo"];
+/** Sends one event to a client that subscribed to a session's plan view. */
+export type Push = (event: PlanView) => Promise<void>;
 
 const recordSchema = z.object({
   path: z.string(), createdAt: z.number(), status: z.enum(["active", "completed"]),
@@ -16,6 +21,8 @@ type Ledger = z.output<typeof ledgerSchema>;
 type Agent = z.output<typeof agentSchema>;
 type RecordPlan = z.output<typeof recordSchema>;
 type Control = { agentId: string; action: "get" | "refresh" | "close"; planId?: string };
+interface Subscriber { push: Push; queue: Promise<void> }
+const hiddenView: PlanView = { card: null, plan: null, visible: false };
 const key = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 export async function boundedJson(path: string, limit = 16384): Promise<unknown> {
   const info = await stat(path);
@@ -24,16 +31,21 @@ export async function boundedJson(path: string, limit = 16384): Promise<unknown>
   if (bytes.length > limit) throw new Error("通知记录过大");
   return JSON.parse(bytes.toString("utf8"));
 }
-export async function atomicJson(path: string, value: unknown): Promise<void> {
+/** Replaces a file with `text` in one step, so a reader never sees a partial write. */
+export async function atomicText(path: string, text: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temporary, JSON.stringify(value), "utf8");
+  await writeFile(temporary, text, "utf8");
   await rename(temporary, path);
+}
+export async function atomicJson(path: string, value: unknown): Promise<void> {
+  await atomicText(path, JSON.stringify(value));
 }
 export class NotificationService {
   private data?: Ledger;
   private queue: Promise<unknown> = Promise.resolve();
   private watches = new Map<string, { path: string; stop: () => void }>();
+  private subscribers = new Map<string, Set<Subscriber>>();
   private disposed = false;
   constructor(private path: string, private api: Api) {}
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -68,6 +80,35 @@ export class NotificationService {
     if (path && !this.disposed) this.watches.set(id, { path, stop: watchPlan(path, () => {
       void this.control({ agentId: id, action: "refresh" }).catch(e => console.error("[plan-checklist] refresh:", String(e)));
     }) });
+  }
+  private drop(subscriber: Subscriber, agentId: string): void {
+    const subscribers = this.subscribers.get(agentId);
+    subscribers?.delete(subscriber);
+    if (subscribers && !subscribers.size) this.subscribers.delete(agentId);
+  }
+  /** Queues one event per subscriber, so each subscriber sees changes in ledger order and a slow or failed push never holds up the ledger. */
+  private send(subscriber: Subscriber, event: PlanView): void {
+    subscriber.queue = subscriber.queue.then(() => subscriber.push(event)).catch(() => undefined);
+  }
+  /** Tells every subscriber of `agentId` the session's current view. Call it after each ledger change. */
+  private emit(agentId: string): void {
+    if (this.disposed) return;
+    const event = this.view(agentId);
+    for (const subscriber of this.subscribers.get(agentId) ?? []) this.send(subscriber, event);
+  }
+  /**
+   * Streams a session's plan view to `push` until `signal` aborts, starting with the current view.
+   * Aborting is the only way a subscriber leaves; it never has to be released by name.
+   */
+  subscribe(agentId: string, push: Push, signal: AbortSignal): void {
+    if (this.disposed || signal.aborted) return;
+    let subscribers = this.subscribers.get(agentId);
+    if (!subscribers) this.subscribers.set(agentId, subscribers = new Set());
+    const subscriber: Subscriber = { push, queue: Promise.resolve() };
+    subscribers.add(subscriber);
+    signal.addEventListener("abort", () => this.drop(subscriber, agentId), { once: true });
+    void this.load().then(() => { if (this.subscribers.get(agentId)?.has(subscriber)) this.send(subscriber, this.view(agentId)); })
+      .catch(e => console.error("[plan-checklist] subscribe:", String(e)));
   }
   private async projectPath(agentId: string, path: string): Promise<{ path: string; workspaceId: string | null }> {
     const snapshot = await this.api.agents.ref(agentId).refresh();
@@ -113,7 +154,7 @@ export class NotificationService {
       target.workspaceId = located.workspaceId;
       target.plans[m.planId] = { ...(known ?? {}), path: located.path, createdAt: m.createdAt, status: m.event === "complete" ? "completed" : "active", card };
       if (!known) target.activePlanId = m.planId;
-      await this.save(next); this.watch(m.agentId);
+      await this.save(next); this.watch(m.agentId); this.emit(m.agentId);
       return this.view(m.agentId);
     });
   }
@@ -128,7 +169,7 @@ export class NotificationService {
         // Source sync and skill completion are independent: neither may prevent the user closing it.
         const next = structuredClone(this.data!);
         next.agents[input.agentId]!.plans[input.planId]!.closedAt ??= new Date().toISOString();
-        await this.save(next); this.watch(input.agentId);
+        await this.save(next); this.watch(input.agentId); this.emit(input.agentId);
       } else if (input.action === "refresh" && !p.closedAt) {
         let card: Card;
         try { card = await this.card(input.agentId, a.activePlanId, p); }
@@ -136,17 +177,30 @@ export class NotificationService {
         if (JSON.stringify(card) !== JSON.stringify(p.card)) {
           const next = structuredClone(this.data!); next.agents[input.agentId]!.plans[a.activePlanId]!.card = card;
           if (!card.warning && (!card.tasks.length || card.tasks.some(t => t.status !== "completed"))) next.agents[input.agentId]!.plans[a.activePlanId]!.status = "active";
-          await this.save(next);
+          await this.save(next); this.emit(input.agentId);
         }
       }
       return this.view(input.agentId);
     });
   }
+  /** Sessions that currently show a plan, for restoring their file watches after a restart. */
   list(): Promise<Array<{ agentId: string; workspaceId: string; planId: string; state: "active" | "completed" }>> {
     return this.serial(async () => Object.entries(this.data!.agents).flatMap(([agentId, a]) => a.workspaceId && !a.plans[a.activePlanId]?.closedAt
       ? [{ agentId, workspaceId: a.workspaceId, planId: a.activePlanId, state: a.plans[a.activePlanId]!.status }] : []));
   }
   async restore(): Promise<void> { for (const p of await this.list()) await this.control({ agentId: p.agentId, action: "refresh" }); }
+  /** A closed session is watched again on its next turn, so only its file watch ends here. */
   stop(id: string): void { this.watches.get(id)?.stop(); this.watches.delete(id); }
-  async dispose(): Promise<void> { this.disposed = true; for (const w of this.watches.values()) w.stop(); this.watches.clear(); await this.queue.catch(() => {}); }
+  /** An archived session shows no plan: tell its subscribers, then stop serving them. */
+  archive(id: string): void {
+    this.stop(id);
+    const subscribers = this.subscribers.get(id);
+    this.subscribers.delete(id);
+    for (const subscriber of subscribers ?? []) this.send(subscriber, hiddenView);
+  }
+  async dispose(): Promise<void> {
+    this.disposed = true; this.subscribers.clear();
+    for (const w of this.watches.values()) w.stop(); this.watches.clear();
+    await this.queue.catch(() => {});
+  }
 }

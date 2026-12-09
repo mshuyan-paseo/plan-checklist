@@ -4,8 +4,7 @@ import { extname, isAbsolute, relative, resolve } from "node:path";
 import { defineAgentTool, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { identitySchema, type PlanView } from "../shared/contracts";
-import { atomicJson, type NotificationService } from "./notifications";
-import type { Api } from "./runtime";
+import { atomicJson, atomicText, type Api, type NotificationService } from "./notifications";
 
 export const PLAN_CHECKLIST_PROMPT = [
   "【执行计划面板工具规范】",
@@ -60,7 +59,8 @@ async function resolveProjectPlanTarget(
   return actual;
 }
 
-async function readExistingSidecar(planPath: string): Promise<z.output<typeof identitySchema> | null> {
+/** The identity file beside a plan, kept as written so a failed reset can put it back byte for byte. */
+async function readSidecar(planPath: string): Promise<{ raw: string; identity: z.output<typeof identitySchema> } | null> {
   const sidecarPath = `${planPath}.paseo-plan.json`;
   let raw: string;
   try {
@@ -69,7 +69,17 @@ async function readExistingSidecar(planPath: string): Promise<z.output<typeof id
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
-  return identitySchema.parse(JSON.parse(raw));
+  return { raw, identity: identitySchema.parse(JSON.parse(raw)) };
+}
+
+/** Puts back what a failed registration replaced: the earlier identity file, or no file when there was none. */
+async function restoreSidecar(sidecarPath: string, raw: string | null): Promise<void> {
+  try {
+    if (raw === null) await unlink(sidecarPath);
+    else await atomicText(sidecarPath, raw);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") console.error("[plan-checklist] 无法恢复计划身份文件：", err);
+  }
 }
 
 function errorResult(error: unknown): AgentToolResult {
@@ -111,8 +121,8 @@ export function createPlanChecklistTools(
         const api = context.paseo as Api;
         const service = await ensureService(api);
         const actualPath = await resolveProjectPlanTarget(context.agent.id, input.path, api);
-        const existing = await readExistingSidecar(actualPath);
-        if (existing && (existing.agentId !== context.agent.id || samePathKey(existing.path) !== samePathKey(actualPath))) {
+        const existing = await readSidecar(actualPath);
+        if (existing && (existing.identity.agentId !== context.agent.id || samePathKey(existing.identity.path) !== samePathKey(actualPath))) {
           throw new Error("该计划文件已归属其他会话或路径已变更，无法直接复用。");
         }
 
@@ -125,7 +135,7 @@ export function createPlanChecklistTools(
               path: actualPath,
               createdAt: Date.now(),
             }
-          : existing;
+          : existing!.identity;
 
         const sidecarPath = `${actualPath}.paseo-plan.json`;
         if (shouldCreateFresh) {
@@ -145,9 +155,9 @@ export function createPlanChecklistTools(
             view,
           });
         } catch (notifyErr) {
-          if (shouldCreateFresh && !existing) {
-            await unlink(sidecarPath).catch(() => undefined);
-          }
+          // An identity the ledger never registered would leave the file claiming a plan that is not
+          // shown, and block the plan it replaced. A reset puts the previous identity back.
+          if (shouldCreateFresh) await restoreSidecar(sidecarPath, existing?.raw ?? null);
           throw notifyErr;
         }
       } catch (err) {
@@ -169,22 +179,22 @@ export function createPlanChecklistTools(
         const api = context.paseo as Api;
         const service = await ensureService(api);
         const actualPath = await resolveProjectPlanTarget(context.agent.id, input.path, api);
-        const existing = await readExistingSidecar(actualPath);
+        const existing = await readSidecar(actualPath);
         if (!existing) {
           throw new Error("未找到该计划文件的登记身份，请先调用 plan_checklist_start。");
         }
-        if (existing.agentId !== context.agent.id || samePathKey(existing.path) !== samePathKey(actualPath)) {
+        if (existing.identity.agentId !== context.agent.id || samePathKey(existing.identity.path) !== samePathKey(actualPath)) {
           throw new Error("该计划文件归属其他会话，当前会话无权标记完成。");
         }
         const view = await service.notify({
-          ...existing,
+          ...existing.identity,
           event: "complete",
           requestId: randomUUID(),
         });
         return successResult({
           ok: true,
           event: "complete",
-          planId: existing.planId,
+          planId: existing.identity.planId,
           path: actualPath,
           view,
         });

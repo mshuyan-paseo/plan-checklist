@@ -1,9 +1,5 @@
-import { open, readFile, mkdir, rename, writeFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { watchFile, unwatchFile } from "node:fs";
-import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
-import { z } from "zod";
-import { cardSchema, type Card } from "../shared/contracts";
 import { parseMarkdownPlan, type Plan } from "../shared/plan";
 
 export async function readPlan(path: string): Promise<Plan> {
@@ -28,34 +24,7 @@ export async function readPlan(path: string): Promise<Plan> {
     return plan;
   } finally { await handle.close(); }
 }
-const storedSchema = z.object({ version: z.literal(1), agents: z.record(z.string(), cardSchema) });
-export class StateFile {
-  private loading?: Promise<Record<string, Card>>;
-  private queue = Promise.resolve();
-  constructor(private path: string) {}
-  load(): Promise<Record<string, Card>> {
-    return this.loading ??= (async () => {
-      try { return storedSchema.parse(JSON.parse(await readFile(this.path, "utf8"))).agents; }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return Object.create(null) as Record<string, Card>;
-        throw new Error(`无法读取计划关联记录，已保留原文件：${error instanceof Error ? error.message : String(error)}`);
-      }
-    })();
-  }
-  set(id: string, card: Card): Promise<void> {
-    const task = this.queue.catch(() => {}).then(async () => {
-      const agents = await this.load();
-      const next = { ...agents, [id]: card };
-      await mkdir(dirname(this.path), { recursive: true });
-      const temp = `${this.path}.${randomUUID()}.tmp`;
-      await writeFile(temp, JSON.stringify({ version: 1, agents: next }), "utf8");
-      await rename(temp, this.path);
-      Object.assign(agents, next);
-    });
-    this.queue = task;
-    return task;
-  }
-}
+
 export function watchPlan(path: string, changed: () => void): () => void {
   // Stat polling also follows atomic editor saves and files temporarily removed or recreated.
   let timer: ReturnType<typeof setTimeout> | undefined;

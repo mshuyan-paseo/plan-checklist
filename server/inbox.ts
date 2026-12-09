@@ -1,22 +1,47 @@
-import { mkdir, readdir, access } from "node:fs/promises";
+import { watch } from "node:fs";
+import { access, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { notificationSchema } from "../shared/contracts";
 import { atomicJson, boundedJson, type NotificationService } from "./notifications";
 
+/** How long directory events settle before a scan, so one save is read once, after it completes. */
+const SETTLE_MS = 75;
+/** Scan cadence on filesystems that cannot report directory changes. */
+const FALLBACK_INTERVAL_MS = 1000;
+
+/**
+ * Delivers the notifications an external skill writes into `inbox/<requestId>.json`, answering each
+ * with `receipts/<requestId>.json`. The directory is watched, so an idle inbox costs nothing.
+ */
 export class NotificationInbox {
   private done = new Set<string>();
   private scanning?: Promise<void>;
-  private timer?: ReturnType<typeof setInterval>;
+  private watcher?: ReturnType<typeof watch>;
+  private fallbackTimer?: ReturnType<typeof setInterval>;
+  private settle?: ReturnType<typeof setTimeout>;
   private stopped = false;
   constructor(private root: string, private service: NotificationService) {}
   async start(): Promise<void> {
     await mkdir(join(this.root, "inbox"), { recursive: true });
     await mkdir(join(this.root, "receipts"), { recursive: true });
     await this.scan();
-    if (!this.stopped) {
-      this.timer = setInterval(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, 300);
-      this.timer.unref();
-    }
+    if (this.stopped) return;
+    try {
+      this.watcher = watch(join(this.root, "inbox"), { persistent: false }, () => this.settleScan());
+      this.watcher.on("error", error => this.fallback(error));
+    } catch (error) { this.fallback(error); }
+  }
+  private settleScan(): void {
+    clearTimeout(this.settle);
+    this.settle = setTimeout(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, SETTLE_MS);
+  }
+  /** Keeps the skill transport working where directory events are unavailable, at the cost of a slow scan. */
+  private fallback(error: unknown): void {
+    this.watcher?.close(); this.watcher = undefined;
+    if (this.stopped || this.fallbackTimer) return;
+    console.error("[plan-checklist] 无法监听通知目录，改为定时扫描：", error instanceof Error ? error.message : String(error));
+    this.fallbackTimer = setInterval(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, FALLBACK_INTERVAL_MS);
+    this.fallbackTimer.unref();
   }
   scan(): Promise<void> { return this.scanning ??= this.drain().finally(() => { this.scanning = undefined; }); }
   private async drain(): Promise<void> {
@@ -49,5 +74,9 @@ export class NotificationInbox {
       await atomicJson(join(this.root, "receipts", file), receipt); this.done.add(file);
     }
   }
-  async dispose(): Promise<void> { this.stopped = true; clearInterval(this.timer); await this.scanning; }
+  async dispose(): Promise<void> {
+    this.stopped = true;
+    clearTimeout(this.settle); clearInterval(this.fallbackTimer); this.watcher?.close();
+    await this.scanning;
+  }
 }

@@ -1,48 +1,46 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-vi.mock("../client/source-picker", () => ({ SourcePicker: () => null }));
+import { describe, expect, it, vi } from "vitest";
+vi.mock("@getpaseo/plugin/client/ui", () => ({ ComposerPill: () => null }));
+vi.mock("../client/plan-panel", () => ({ PlanPanel: () => null }));
 import contribute from "../index.client";
+import { planPill } from "../client/plan-view";
+import type { PlanView } from "../shared/contracts";
 
-afterEach(() => vi.useRealTimers());
-describe("notified composer pills", () => {
-  it("only registers notified plans and removes ended plans without affecting other sessions", async () => {
-    vi.useFakeTimers();
-    let plans: any[] = [];
-    const added: any[] = [], removed: string[] = [];
-    const release = vi.fn(async () => {});
+const view = (patch: Partial<PlanView>): PlanView => ({ card: null, plan: null, visible: false, ...patch });
+const card = { title: "计划", tasks: [], source: { kind: "file" as const, path: "docs/plan.md" } };
+
+describe("composer pill item", () => {
+  it("registers one declarative pill item and the compatibility renderer, then cleans both up", async () => {
+    const items: any[] = [], renderers: any[] = [], released: string[] = [];
     const client = {
-      rpc: async () => ({ plans }), addTimelineRenderer: () => () => {},
-      addComposerPill: (p: any) => { added.push(p); return { remove: () => removed.push(p.agentId), update: (patch: any) => Object.assign(p.button, patch) }; },
-      paseo: { agents: { list: async () => ({
-        entries: ["a", "b", "unnotified"].map(id => ({ agent: { id, workspaceId: "w", archivedAt: null } })),
-        pageInfo: {}, subscription: { release, subscribe: () => () => {} },
-      }) } },
+      addComposerPillItem: (contribution: any) => { items.push(contribution); return () => { released.push("pill"); }; },
+      addTimelineRenderer: (contribution: any) => { renderers.push(contribution); return () => { released.push("renderer"); }; },
     };
     const cleanup = contribute(client as any);
-    try {
-      await vi.advanceTimersByTimeAsync(1); expect(added).toHaveLength(0);
-      plans = [{ agentId: "a", workspaceId: "w", planId: "first", state: "active" }, { agentId: "b", workspaceId: "w", planId: "other", state: "active" }];
-      await vi.advanceTimersByTimeAsync(1000); expect(added.map(p => p.agentId)).toEqual(["a", "b"]);
-      plans = plans.slice(1);
-      await vi.advanceTimersByTimeAsync(1000); expect(removed).toEqual(["a"]);
-      plans.push({ agentId: "a", workspaceId: "w", planId: "new" });
-      await vi.advanceTimersByTimeAsync(1000); expect(added.map(p => p.agentId)).toEqual(["a", "b", "a"]);
-      expect(added[0].button.behavior.kind).toBe("popover");
-      plans = plans.map(p => p.agentId === "b" ? { ...p, state: "completed" } : p);
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(added.find(p => p.agentId === "b").button.label).toContain("已完成");
-      expect(removed).toEqual(["a"]); expect(added).toHaveLength(3);
-    } finally { await cleanup(); }
-    expect(release).toHaveBeenCalledOnce();
-    const count = added.length; await vi.advanceTimersByTimeAsync(3000); expect(added).toHaveLength(count);
+    expect(items).toHaveLength(1);
+    // Paseo mounts the item's component for each visible session tab and passes it that session's agentId.
+    expect(items[0]).toMatchObject({ id: "execution-plan", title: "执行计划" });
+    expect(typeof items[0].Component).toBe("function");
+    expect(items[0]).not.toHaveProperty("agentId");
+    expect(items[0]).not.toHaveProperty("workspaceId");
+
+    expect(renderers).toHaveLength(1);
+    const renderer = renderers[0];
+    expect(renderer.kind).toBe("execution-plan");
+    // Items stored by older plugin versions, whatever they hold, render nothing instead of an "unavailable" notice.
+    expect(renderer.schema.safeParse({ title: "旧计划", tasks: [], source: { kind: "native" } }).success).toBe(true);
+    expect(renderer.schema.safeParse({ title: "旧计划", tasks: [], source: { kind: "file", path: "p.md" } }).success).toBe(true);
+    expect(renderer.Component({ item: { type: "plugin", kind: "execution-plan", version: 1, data: { title: "旧计划" } } } as any)).toBeNull();
+
+    await cleanup();
+    expect(released).toEqual(["renderer", "pill"]);
   });
-  it("does not add pills after disposal when visibility RPC resolves late", async () => {
-    let finish!: (value: any) => void;
-    const add = vi.fn();
-    const cleanup = contribute({
-      rpc: () => new Promise(resolve => { finish = resolve; }), addTimelineRenderer: () => () => {}, addComposerPill: add,
-      paseo: { agents: { list: async () => ({ entries: [], pageInfo: {}, subscription: { release: async () => {}, subscribe: () => () => {} } }) } },
-    } as any);
-    await cleanup(); finish({ plans: [{ agentId: "a", workspaceId: "w", planId: "p" }] });
-    await Promise.resolve(); expect(add).not.toHaveBeenCalled();
+
+  it("shows a pill only for a visible plan, naming a completed plan", () => {
+    expect(planPill(null)).toBeNull();
+    expect(planPill(view({}))).toBeNull();
+    expect(planPill(view({ plan: { id: "p", state: "closed" } }))).toBeNull();
+    expect(planPill(view({ card, visible: true }))).toBeNull();
+    expect(planPill(view({ card, plan: { id: "p", state: "active" }, visible: true }))).toEqual({ title: "执行计划", label: "计划" });
+    expect(planPill(view({ card, plan: { id: "p", state: "completed" }, visible: true }))).toEqual({ title: "执行计划", label: "计划 · 已完成" });
   });
 });

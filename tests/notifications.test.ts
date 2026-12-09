@@ -3,8 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { NotificationService } from "../server/notifications";
-import type { Api } from "../server/runtime";
+import { NotificationService, type Api } from "../server/notifications";
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "plan-notifications-"));

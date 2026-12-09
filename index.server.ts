@@ -1,11 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { planRpc, visiblePlansRpc } from "./shared/contracts";
+import { planRpc, planSubscription } from "./shared/contracts";
 import { createPlanChecklistTools, PLAN_CHECKLIST_PROMPT, shouldInjectPlanTools } from "./server/agent-tools";
 import { NotificationInbox } from "./server/inbox";
-import { NotificationService } from "./server/notifications";
-import type { Api } from "./server/runtime";
+import { NotificationService, type Api } from "./server/notifications";
 
 export function createPlanChecklistServer(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
@@ -45,7 +44,7 @@ export function createPlanChecklistServer(server: PluginServerContext) {
       await (await ensure(paseo)).control({ agentId: event.agent.id, action: "refresh" });
     }),
     server.addHook("agent.archive.after", async (event) => {
-      service?.stop(event.agent.id);
+      service?.archive(event.agent.id);
     }),
     server.addHook("agent.close.after", async (event) => {
       service?.stop(event.agent.id);
@@ -53,9 +52,18 @@ export function createPlanChecklistServer(server: PluginServerContext) {
   ];
 
   server.handle(planRpc, async (input, { paseo }) => (await ensure(paseo)).control(input));
-  server.handle(visiblePlansRpc, async (_input, { paseo }) => ({
-    plans: await (await ensure(paseo)).list(),
-  }));
+
+  server.handle(planSubscription, (input, { push, signal, paseo }) => {
+    // Nothing is returned on purpose: a promise here would close the subscription once it settled.
+    void (async () => {
+      const ready = await ensure(paseo);
+      // An archived session keeps its record but shows no plan.
+      const archived = await paseo.agents.ref(input.agentId).refresh().then(snapshot => !!snapshot?.agent?.archivedAt, () => false);
+      if (!archived) ready.subscribe(input.agentId, push, signal);
+    })().catch(error => {
+      if (!disposed) console.error("[plan-checklist] 订阅计划视图失败：", error instanceof Error ? error.message : error);
+    });
+  });
 
   return async () => {
     disposed = true;

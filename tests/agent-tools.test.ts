@@ -1,11 +1,11 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import { createPlanChecklistServer } from "../index.server";
 import { shouldInjectPlanTools } from "../server/agent-tools";
-import type { Api } from "../server/runtime";
+import type { Api } from "../server/notifications";
 
 type HookFn = (...args: any[]) => any;
 
@@ -144,6 +144,82 @@ describe("plan-checklist built-in agent tools", () => {
       expect(completed.isError).toBeUndefined();
       expect(completed.structuredContent.ok).toBe(true);
       expect(completed.structuredContent.view.plan.state).toBe("completed");
+    } finally {
+      await cleanup();
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("puts the previous identity back when a reset fails to register", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plan-reset-"));
+    const project = join(root, "project");
+    const home = join(root, "home");
+    await mkdir(project, { recursive: true });
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = home;
+
+    const { hooks, server, makeApi } = createServerHarness(project);
+    const cleanup = createPlanChecklistServer(server);
+
+    try {
+      const opened = (await hooks.get("agent.open.before")!({
+        request: { background: false, purpose: "interactive", labels: {}, appendSystemPrompt: [], tools: [] },
+      })) as { tools: Array<{ name: string; execute: HookFn }> };
+      const [startTool, completeTool] = opened.tools;
+      expect(opened.tools.map((t) => t.name)).toEqual(["plan_checklist_start", "plan_checklist_complete"]);
+      const planFile = join(project, "task_plan.md");
+      const sidecar = `${planFile}.paseo-plan.json`;
+      await writeFile(planFile, "# Plan\n- [x] done\n");
+      const ctx = { agent: { id: "agent-a", cwd: project, workspaceId: "ws-1" }, paseo: makeApi("agent-a"), signal: new AbortController().signal };
+
+      const first = (await startTool!.execute({ path: "task_plan.md" }, ctx)) as { structuredContent: { ok: boolean; planId: string } };
+      expect(first.structuredContent.ok).toBe(true);
+      const originalPlanId = first.structuredContent.planId;
+      const originalSidecar = await readFile(sidecar, "utf8");
+
+      // The tool writes the new identity before the ledger reads the plan. A plan the ledger cannot
+      // read makes that registration fail after the identity file was already replaced.
+      await writeFile(planFile, Buffer.from([0xff, 0xfe, 0xfd]));
+      const reset = (await startTool!.execute({ path: "task_plan.md", reset: true }, ctx)) as { isError?: boolean; structuredContent: { ok: boolean } };
+      expect(reset.isError).toBe(true);
+      expect(reset.structuredContent.ok).toBe(false);
+      expect(await readFile(sidecar, "utf8")).toBe(originalSidecar);
+
+      // The plan shown before the reset is still the registered one and completes under its own identity.
+      await writeFile(planFile, "# Plan\n- [x] done\n");
+      const completed = (await completeTool!.execute({ path: "task_plan.md" }, ctx)) as { isError?: boolean; structuredContent: { ok: boolean; planId: string } };
+      expect(completed.isError).toBeUndefined();
+      expect(completed.structuredContent.ok).toBe(true);
+      expect(completed.structuredContent.planId).toBe(originalPlanId);
+    } finally {
+      await cleanup();
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves no identity file when a first registration fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plan-first-fail-"));
+    const project = join(root, "project");
+    const home = join(root, "home");
+    await mkdir(project, { recursive: true });
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = home;
+    const { hooks, server, makeApi } = createServerHarness(project);
+    const cleanup = createPlanChecklistServer(server);
+    try {
+      const opened = (await hooks.get("agent.open.before")!({
+        request: { background: false, purpose: "interactive", labels: {}, appendSystemPrompt: [], tools: [] },
+      })) as { tools: Array<{ name: string; execute: HookFn }> };
+      const planFile = join(project, "task_plan.md");
+      await writeFile(planFile, Buffer.from([0xc3, 0x28]));
+      const ctx = { agent: { id: "agent-a", cwd: project, workspaceId: "ws-1" }, paseo: makeApi("agent-a"), signal: new AbortController().signal };
+      const failed = (await opened.tools[0]!.execute({ path: "task_plan.md" }, ctx)) as { isError?: boolean };
+      expect(failed.isError).toBe(true);
+      await expect(readFile(`${planFile}.paseo-plan.json`, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await cleanup();
       if (prevHome === undefined) delete process.env.PASEO_HOME;

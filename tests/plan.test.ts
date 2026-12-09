@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseMarkdownPlan, nativePlan, progress } from "../shared/plan";
+import { parseMarkdownPlan, progress } from "../shared/plan";
 
 describe("Markdown execution plan", () => {
   it("uses planning-with-files phase status and skips instructional examples", () => {
@@ -34,11 +34,5 @@ describe("Markdown execution plan", () => {
   it("preserves duplicate task occurrences with unique identities", () => {
     const tasks = parseMarkdownPlan("- [ ] check\n- [x] check", "x.md").tasks;
     expect(tasks[0]!.id).not.toBe(tasks[1]!.id);
-  });
-});
-describe("native plans", () => {
-  it("keeps explicit in-progress status and falls back to completed flag", () => {
-    const plan = nativePlan([{ text: "A", completed: false, status: "in_progress" }, { text: "B", completed: true }]);
-    expect(plan.tasks.map(t => t.status)).toEqual(["in_progress", "completed"]);
   });
 });

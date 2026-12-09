@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rename, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
-import { readPlan, StateFile, watchPlan } from "../server/files";
+import { readPlan, watchPlan } from "../server/files";
 
 describe("real plan files", () => {
   it("reads UTF-8 files and rejects directories and oversized files", async () => {
@@ -13,20 +13,6 @@ describe("real plan files", () => {
     await expect(readPlan(dir)).rejects.toThrow();
     await writeFile(file, "a".repeat(512 * 1024 + 1));
     await expect(readPlan(file)).rejects.toThrow(/大|limit/);
-  });
-  it("persists snapshots and restores them without dropping other agents", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "paseo-plan-store-"));
-    const path = join(dir, "state.json");
-    const store = new StateFile(path);
-    const card = { title: "P", tasks: [], source: { kind: "file" as const, path: "p.md" } };
-    await Promise.all([store.set("a", card), store.set("b", card)]);
-    expect(Object.keys(await new StateFile(path).load()).sort()).toEqual(["a", "b"]);
-  });
-  it("does not overwrite invalid persisted state", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "paseo-plan-invalid-"));
-    const path = join(dir, "state.json");
-    await writeFile(path, "broken");
-    await expect(new StateFile(path).load()).rejects.toThrow();
   });
   it("observes atomic file replacements and releases its watcher", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-plan-watch-"));
