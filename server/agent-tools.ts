@@ -122,8 +122,11 @@ export function createPlanChecklistTools(
         const service = await ensureService(api);
         const actualPath = await resolveProjectPlanTarget(context.agent.id, input.path, api);
         const existing = await readSidecar(actualPath);
-        if (existing && (existing.identity.agentId !== context.agent.id || samePathKey(existing.identity.path) !== samePathKey(actualPath))) {
-          throw new Error("该计划文件已归属其他会话或路径已变更，无法直接复用。");
+        // An identity written by another session, or under another path, belongs to its writer. Reusing it is
+        // refused; an explicit reset issues a new identity for this session instead, which is how a plan file
+        // synced from another machine is taken over without editing anything by hand.
+        if (existing && !input.reset && (existing.identity.agentId !== context.agent.id || samePathKey(existing.identity.path) !== samePathKey(actualPath))) {
+          throw new Error("该计划文件已归属其他会话或路径已变更，无法直接复用；如需在当前会话作为新计划重新展示，请传入 reset: true。");
         }
 
         const shouldCreateFresh = !existing || input.reset === true;

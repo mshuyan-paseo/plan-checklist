@@ -15,7 +15,8 @@ const recordSchema = z.object({
   path: z.string(), createdAt: z.number(), status: z.enum(["active", "completed"]),
   closedAt: z.string().optional(), card: cardSchema,
 });
-const agentSchema = z.object({ workspaceId: z.string().nullable(), activePlanId: z.string(), plans: z.record(z.string(), recordSchema) });
+/** `retiredAt` marks a session the daemon said it no longer holds unarchived: its record is kept but not served. */
+const agentSchema = z.object({ workspaceId: z.string().nullable(), activePlanId: z.string(), retiredAt: z.string().optional(), plans: z.record(z.string(), recordSchema) });
 const ledgerSchema = z.object({ version: z.literal(1), agents: z.record(z.string(), agentSchema) });
 type Ledger = z.output<typeof ledgerSchema>;
 type Agent = z.output<typeof agentSchema>;
@@ -24,6 +25,8 @@ type Control = { agentId: string; action: "get" | "refresh" | "close"; planId?: 
 interface Subscriber { push: Push; queue: Promise<void> }
 const hiddenView: PlanView = { card: null, plan: null, visible: false };
 const key = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+/** The daemon answered and does not hold the session unarchived any more. A lookup that fails never yields this. */
+class SessionGoneError extends Error {}
 export async function boundedJson(path: string, limit = 16384): Promise<unknown> {
   const info = await stat(path);
   if (!info.isFile() || info.size > limit) throw new Error("通知记录格式或大小不正确");
@@ -62,18 +65,18 @@ export class NotificationService {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`计划通知记录无法读取，已保留原文件：${String(e)}`);
       this.data = { version: 1, agents: {} };
     }
-    for (const id of Object.keys(this.data.agents)) this.watch(id);
+    // Reading the ledger starts no file watch: `restore` first finds out which sessions are still held.
   }
   private agent(id: string): Agent | undefined { return Object.hasOwn(this.data!.agents, id) ? this.data!.agents[id] : undefined; }
   private view(id: string): PlanView {
     const a = this.agent(id), p = a?.plans[a.activePlanId];
-    const visible = !!p && !p.closedAt;
+    const visible = !!p && !p.closedAt && !a!.retiredAt;
     return { card: visible ? p!.card : null, visible, plan: p ? { id: a!.activePlanId, state: p.closedAt ? "closed" : p.status } : null };
   }
   private async save(next: Ledger): Promise<void> { await atomicJson(this.path, next); this.data = next; }
   private watch(id: string): void {
     const a = this.agent(id), p = a?.plans[a.activePlanId];
-    const path = p && !p.closedAt ? p.path : undefined;
+    const path = p && !p.closedAt && !a!.retiredAt ? p.path : undefined;
     const old = this.watches.get(id);
     if (path === old?.path) return;
     old?.stop(); this.watches.delete(id);
@@ -112,7 +115,7 @@ export class NotificationService {
   }
   private async projectPath(agentId: string, path: string): Promise<{ path: string; workspaceId: string | null }> {
     const snapshot = await this.api.agents.ref(agentId).refresh();
-    if (!snapshot?.agent || snapshot.agent.archivedAt) throw new Error("无法通知不存在或已归档的会话");
+    if (!snapshot?.agent || snapshot.agent.archivedAt) throw new SessionGoneError("无法通知不存在或已归档的会话");
     const cwd = await realpath(snapshot.agent.cwd);
     if (!isAbsolute(path)) throw new Error("计划通知需要项目内的绝对路径");
     const actual = await realpath(path), diff = relative(cwd, actual);
@@ -151,6 +154,7 @@ export class NotificationService {
       const next = structuredClone(this.data!);
       if (!Object.hasOwn(next.agents, m.agentId)) next.agents[m.agentId] = { workspaceId: located.workspaceId, activePlanId: m.planId, plans: {} };
       const target = next.agents[m.agentId]!;
+      delete target.retiredAt; // A session that registers a plan is being served again.
       target.workspaceId = located.workspaceId;
       target.plans[m.planId] = { ...(known ?? {}), path: located.path, createdAt: m.createdAt, status: m.event === "complete" ? "completed" : "active", card };
       if (!known) target.activePlanId = m.planId;
@@ -161,7 +165,8 @@ export class NotificationService {
   control(input: Control): Promise<PlanView> {
     return this.serial(async () => {
       const a = this.agent(input.agentId), p = a?.plans[a.activePlanId];
-      if (!a || !p) return this.view(input.agentId);
+      // A retired session shows no plan until `resume` finds it held by the daemon again.
+      if (!a || !p || a.retiredAt) return this.view(input.agentId);
       if (input.action === "close") {
         if (!input.planId || !Object.hasOwn(a.plans, input.planId)) throw new Error("计划标识不存在，请刷新面板");
         if (input.planId !== a.activePlanId || p.closedAt) return this.view(input.agentId);
@@ -173,7 +178,13 @@ export class NotificationService {
       } else if (input.action === "refresh" && !p.closedAt) {
         let card: Card;
         try { card = await this.card(input.agentId, a.activePlanId, p); }
-        catch (e) { card = { ...p.card, warning: `同步失败：${String(e).slice(0, 400)}` }; }
+        catch (e) {
+          // A session the daemon no longer holds is retired, not reported as a sync failure on every refresh.
+          if (e instanceof SessionGoneError) { await this.retire(input.agentId); return this.view(input.agentId); }
+          card = { ...p.card, warning: `同步失败：${String(e).slice(0, 400)}` };
+        }
+        // The session is still held, so its file is watched again even if this refresh could not read it.
+        this.watch(input.agentId);
         if (JSON.stringify(card) !== JSON.stringify(p.card)) {
           const next = structuredClone(this.data!); next.agents[input.agentId]!.plans[a.activePlanId]!.card = card;
           if (!card.warning && (!card.tasks.length || card.tasks.some(t => t.status !== "completed"))) next.agents[input.agentId]!.plans[a.activePlanId]!.status = "active";
@@ -183,13 +194,45 @@ export class NotificationService {
       return this.view(input.agentId);
     });
   }
-  /** Sessions that currently show a plan, for restoring their file watches after a restart. */
+  /** Sessions that currently show a plan, for refreshing their plan and file watch after a restart. */
   list(): Promise<Array<{ agentId: string; workspaceId: string; planId: string; state: "active" | "completed" }>> {
-    return this.serial(async () => Object.entries(this.data!.agents).flatMap(([agentId, a]) => a.workspaceId && !a.plans[a.activePlanId]?.closedAt
+    return this.serial(async () => Object.entries(this.data!.agents).flatMap(([agentId, a]) => a.workspaceId && !a.retiredAt && !a.plans[a.activePlanId]?.closedAt
       ? [{ agentId, workspaceId: a.workspaceId, planId: a.activePlanId, state: a.plans[a.activePlanId]!.status }] : []));
   }
   async restore(): Promise<void> { for (const p of await this.list()) await this.control({ agentId: p.agentId, action: "refresh" }); }
-  /** A closed session is watched again on its next turn, so only its file watch ends here. */
+  /** `gone` only when the daemon answered and no longer holds the session unarchived; a failed lookup proves nothing. */
+  private async liveness(id: string): Promise<"live" | "gone"> {
+    try { const snapshot = await this.api.agents.ref(id).refresh(); return snapshot?.agent && !snapshot.agent.archivedAt ? "live" : "gone"; }
+    catch { return "live"; }
+  }
+  /**
+   * Makes sure a session the daemon still holds is watched again, and stops serving one it no longer holds.
+   * The start of a turn and a client subscription both call it; a refresh that finds the session gone retires
+   * it as well. It is safe to repeat: a live session ends up with exactly one file watch.
+   */
+  resume(id: string): Promise<"live" | "gone"> {
+    return this.serial(async () => {
+      if (await this.liveness(id) === "gone") { if (this.agent(id)) await this.retire(id); return "gone"; }
+      const a = this.agent(id);
+      if (a?.retiredAt) {
+        const next = structuredClone(this.data!); delete next.agents[id]!.retiredAt;
+        await this.save(next); this.emit(id);
+      }
+      this.watch(id);
+      return "live";
+    });
+  }
+  /** The daemon no longer holds this session unarchived: stop its watch and drop the stale sync warning, keeping the record. */
+  private async retire(id: string): Promise<void> {
+    this.stop(id);
+    const a = this.agent(id)!;
+    if (a.retiredAt && !a.plans[a.activePlanId]?.card.warning) return;
+    const next = structuredClone(this.data!), target = next.agents[id]!;
+    target.retiredAt ??= new Date().toISOString();
+    delete target.plans[target.activePlanId]!.card.warning;
+    await this.save(next); this.emit(id);
+  }
+  /** A closed session is watched again when it next runs a turn or a client opens its plan, through `resume`. */
   stop(id: string): void { this.watches.get(id)?.stop(); this.watches.delete(id); }
   /** An archived session shows no plan: tell its subscribers, then stop serving them. */
   archive(id: string): void {

@@ -17,15 +17,18 @@ export function createPlanChecklistServer(server: PluginServerContext) {
   async function ensure(paseo: Api): Promise<NotificationService> {
     if (disposed) throw new Error("计划插件已停止");
     if (!service) {
-      service = new NotificationService(join(root, "lifecycle.json"), paseo);
-      inbox = new NotificationInbox(root, service);
-      starting = (async () => {
-        await service!.restore();
-        await inbox!.start();
-      })();
+      const created = new NotificationService(join(root, "lifecycle.json"), paseo), createdInbox = new NotificationInbox(root, created);
+      service = created; inbox = createdInbox;
+      starting = (async () => { await created.restore(); await createdInbox.start(); })().catch(async (error: unknown) => {
+        // A start that failed is not picked up again half-done. Nothing here rewrites the ledger, so a damaged
+        // file stays as it is until it is repaired, and the next call starts over.
+        if (service === created) { service = undefined; inbox = undefined; starting = undefined; }
+        await createdInbox.dispose(); await created.dispose();
+        throw error;
+      });
     }
     await starting;
-    return service;
+    return service!;
   }
 
   const unhooks = [
@@ -37,8 +40,9 @@ export function createPlanChecklistServer(server: PluginServerContext) {
         tools: [...request.tools, ...createPlanChecklistTools(ensure)],
       };
     }),
-    server.addHook("agent.turn.before", async (_event, { paseo }) => {
-      await ensure(paseo);
+    server.addHook("agent.turn.before", async (event, { paseo }) => {
+      // A session that was closed releases its file watch; a new turn brings the watch back.
+      await (await ensure(paseo)).resume(event.agent.id);
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       await (await ensure(paseo)).control({ agentId: event.agent.id, action: "refresh" });
@@ -57,9 +61,8 @@ export function createPlanChecklistServer(server: PluginServerContext) {
     // Nothing is returned on purpose: a promise here would close the subscription once it settled.
     void (async () => {
       const ready = await ensure(paseo);
-      // An archived session keeps its record but shows no plan.
-      const archived = await paseo.agents.ref(input.agentId).refresh().then(snapshot => !!snapshot?.agent?.archivedAt, () => false);
-      if (!archived) ready.subscribe(input.agentId, push, signal);
+      // Only a session the daemon still holds unarchived is served; `resume` also brings its file watch back.
+      if (await ready.resume(input.agentId) !== "gone") ready.subscribe(input.agentId, push, signal);
     })().catch(error => {
       if (!disposed) console.error("[plan-checklist] 订阅计划视图失败：", error instanceof Error ? error.message : error);
     });

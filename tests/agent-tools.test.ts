@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import { createPlanChecklistServer } from "../index.server";
@@ -122,18 +123,27 @@ describe("plan-checklist built-in agent tools", () => {
       expect(prematureComplete.isError).toBe(true);
       expect(prematureComplete.structuredContent.ok).toBe(false);
 
-      // Cross-agent attempt on the same file must be rejected
+      // Another session cannot reuse this file's identity. A reset may hand the file over, but on this
+      // host the ledger still shows it for the first session, so the earlier identity is put back.
       const ctxB = {
         agent: { id: "agent-b", cwd: project, workspaceId: "ws-1" },
         paseo: makeApi("agent-b"),
         signal: new AbortController().signal,
       };
+      const reused = (await startTool!.execute({ path: "docs/task_plan.md" }, ctxB)) as {
+        isError?: boolean;
+        structuredContent: { ok: boolean; error?: string };
+      };
+      expect(reused.isError).toBe(true);
+      expect(reused.structuredContent.ok).toBe(false);
+      expect(reused.structuredContent.error).toMatch(/无法直接复用.*reset/);
       const hijacked = (await startTool!.execute({ path: "docs/task_plan.md", reset: true }, ctxB)) as {
         isError?: boolean;
-        structuredContent: { ok: boolean };
+        structuredContent: { ok: boolean; error?: string };
       };
       expect(hijacked.isError).toBe(true);
       expect(hijacked.structuredContent.ok).toBe(false);
+      expect(hijacked.structuredContent.error).toMatch(/已归属另一个会话/);
 
       // Check off steps and complete cleanly
       await writeFile(planFile, "# Test Plan\n- [x] Step 1\n- [x] Step 2\n", "utf8");
@@ -220,6 +230,47 @@ describe("plan-checklist built-in agent tools", () => {
       const failed = (await opened.tools[0]!.execute({ path: "task_plan.md" }, ctx)) as { isError?: boolean };
       expect(failed.isError).toBe(true);
       await expect(readFile(`${planFile}.paseo-plan.json`, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await cleanup();
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hands a plan file synced from another machine over to the new session when reset is asked", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plan-takeover-"));
+    const project = join(root, "project"), home = join(root, "home");
+    await mkdir(join(project, "docs"), { recursive: true });
+    const planFile = join(project, "docs", "task_plan.md"), sidecar = `${planFile}.paseo-plan.json`;
+    await writeFile(planFile, "# Plan\n- [ ] step\n");
+    // The first machine registered the plan where it lived under another path; the project was then synced here.
+    const foreign = { version: 1, agentId: "agent-on-other-machine", planId: randomUUID(), path: join(root, "elsewhere", "docs", "task_plan.md"), createdAt: 1 };
+    const written = JSON.stringify(foreign);
+    await writeFile(sidecar, written);
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = home;
+    const { hooks, server, makeApi } = createServerHarness(project);
+    const cleanup = createPlanChecklistServer(server);
+    try {
+      const opened = (await hooks.get("agent.open.before")!({
+        request: { background: false, purpose: "interactive", labels: {}, appendSystemPrompt: [], tools: [] },
+      })) as { tools: Array<{ name: string; execute: HookFn }> };
+      const [startTool] = opened.tools;
+      const ctx = { agent: { id: "agent-new", cwd: project, workspaceId: "ws-1" }, paseo: makeApi("agent-new"), signal: new AbortController().signal };
+
+      // Without a reset the other machine's identity is neither reused nor changed.
+      const refused = (await startTool!.execute({ path: "docs/task_plan.md" }, ctx)) as { isError?: boolean; structuredContent: { ok: boolean; error?: string } };
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent.error).toMatch(/无法直接复用/);
+      expect(await readFile(sidecar, "utf8")).toBe(written);
+
+      const taken = (await startTool!.execute({ path: "docs/task_plan.md", reset: true }, ctx)) as { isError?: boolean; structuredContent: { ok: boolean; planId: string; view: { visible: boolean } } };
+      expect(taken.isError).toBeUndefined();
+      expect(taken.structuredContent.ok).toBe(true);
+      expect(taken.structuredContent.view.visible).toBe(true);
+      expect(JSON.parse(await readFile(sidecar, "utf8"))).toMatchObject({ version: 1, agentId: "agent-new", planId: taken.structuredContent.planId, path: planFile, createdAt: expect.any(Number) });
+      expect(taken.structuredContent.planId).not.toBe(foreign.planId);
     } finally {
       await cleanup();
       if (prevHome === undefined) delete process.env.PASEO_HOME;
