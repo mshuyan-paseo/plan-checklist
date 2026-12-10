@@ -267,12 +267,60 @@ describe("plan view subscription", () => {
       expect(await ledgerText()).toBe(settled);
       expect(watchCount(plans["agent-gone"]!)).toBe(0);
 
+      // A failed lookup proves nothing: a retired session stays retired instead of waking up.
+      answers["agent-gone"] = async () => { throw new Error("daemon reconnecting"); };
+      await NEXT_TURN(f, "agent-gone");
+      expect(JSON.parse(await ledgerText()).agents["agent-gone"].retiredAt).toBeTruthy();
+      expect(watchCount(plans["agent-gone"]!)).toBe(0);
+      expect(await CONTROL_CALL(f, "agent-gone")).toMatchObject({ card: null, visible: false });
+
       // A session the daemon holds again shows its plan once more.
       answers["agent-gone"] = held("agent-gone");
       await NEXT_TURN(f, "agent-gone");
       expect((await CONTROL_CALL(f, "agent-gone")).visible).toBe(true);
       expect(watchCount(plans["agent-gone"]!)).toBe(1);
       expect(JSON.parse(await ledgerText()).agents["agent-gone"].retiredAt).toBeUndefined();
+    } finally {
+      await cleanup();
+      if (previousHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = previousHome;
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it("skips the daemon query for sessions without a ledger record and serves them a hidden view", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plan-no-record-"));
+    const previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = join(root, "home");
+    const project = join(root, "project"); await mkdir(project);
+    const settings = join(process.env.PASEO_HOME, "plugin-settings", "plan-checklist");
+    await mkdir(settings, { recursive: true });
+    const planPath = join(project, "recorded.md"), planId = randomUUID();
+    await writeFile(planPath, "# recorded\n- [ ] step");
+    await writeFile(`${planPath}.paseo-plan.json`, JSON.stringify({ version: 1, agentId: "agent-recorded", planId, path: planPath, createdAt: 1 }));
+    await writeFile(join(settings, "lifecycle.json"), JSON.stringify({ version: 1, agents: {
+      "agent-recorded": { workspaceId: "ws-1", activePlanId: planId, plans: { [planId]: { path: planPath, createdAt: 1, status: "active", card: { title: "recorded", tasks: [], source: { kind: "file", path: planPath } } } } },
+    } }));
+    const asked: string[] = [];
+    const f = createHarness(project, async id => {
+      asked.push(id);
+      return { agent: { id, cwd: project, workspaceId: "ws-1", archivedAt: id === "agent-archived" ? "2026-12-01T00:00:00.000Z" : null } };
+    });
+    const cleanup = createPlanChecklistServer(f.server);
+    try {
+      // A turn of a session the ledger never recorded must not queue a daemon lookup.
+      await NEXT_TURN(f, "agent-none");
+      expect(asked).not.toContain("agent-none");
+      // A recorded session still gets its liveness check and exactly one watch.
+      await NEXT_TURN(f, "agent-recorded");
+      expect(asked).toContain("agent-recorded");
+      expect(watchCount(planPath)).toBe(1);
+      // Subscribing without a record yields the hidden view. An archived session without a record is
+      // no longer refused through a daemon query; it simply sees nothing until its subscriber aborts.
+      const none = subscribe(f.handlers, f.api, "agent-none");
+      await expect.poll(() => none.last()).toEqual({ card: null, plan: null, visible: false });
+      const archived = subscribe(f.handlers, f.api, "agent-archived");
+      await expect.poll(() => archived.last()).toEqual({ card: null, plan: null, visible: false });
+      expect(asked).not.toContain("agent-archived");
     } finally {
       await cleanup();
       if (previousHome === undefined) delete process.env.PASEO_HOME; else process.env.PASEO_HOME = previousHome;

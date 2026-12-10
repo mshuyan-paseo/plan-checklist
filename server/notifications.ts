@@ -144,8 +144,15 @@ export class NotificationService {
       } else if (m.event !== "start") throw new Error("请先通知计划开始");
       const located = await this.projectPath(m.agentId, m.path);
       await this.identity(m.agentId, m.planId, located.path, m.createdAt);
+      // Only a session that is still served and still shows this file blocks a takeover: a retired
+      // session or a closed/replaced plan no longer displays it, so `reset` may hand the file over.
+      // The old record is kept as history; the refusal names the owner and the way out.
       for (const [owner, agent] of Object.entries(this.data!.agents)) {
-        if (owner !== m.agentId && Object.values(agent.plans).some(p => key(p.path) === key(located.path))) throw new Error("该文件已归属另一个会话");
+        if (owner === m.agentId || agent.retiredAt) continue;
+        const shown = agent.plans[agent.activePlanId];
+        if (shown && !shown.closedAt && key(shown.path) === key(located.path)) {
+          throw new Error(`该文件正由会话 ${owner} 展示；请先在那个会话结束这份计划，再在本会话传入 reset: true 重新展示`);
+        }
       }
       const active = a?.plans[a.activePlanId];
       if (!known && active && m.createdAt < active.createdAt) throw new Error("旧计划通知已过期");
@@ -200,21 +207,25 @@ export class NotificationService {
       ? [{ agentId, workspaceId: a.workspaceId, planId: a.activePlanId, state: a.plans[a.activePlanId]!.status }] : []));
   }
   async restore(): Promise<void> { for (const p of await this.list()) await this.control({ agentId: p.agentId, action: "refresh" }); }
-  /** `gone` only when the daemon answered and no longer holds the session unarchived; a failed lookup proves nothing. */
-  private async liveness(id: string): Promise<"live" | "gone"> {
+  /** `gone` only when the daemon answered and no longer holds the session unarchived; `unknown` when the lookup failed. */
+  private async liveness(id: string): Promise<"live" | "gone" | "unknown"> {
     try { const snapshot = await this.api.agents.ref(id).refresh(); return snapshot?.agent && !snapshot.agent.archivedAt ? "live" : "gone"; }
-    catch { return "live"; }
+    catch { return "unknown"; }
   }
   /**
    * Makes sure a session the daemon still holds is watched again, and stops serving one it no longer holds.
    * The start of a turn and a client subscription both call it; a refresh that finds the session gone retires
    * it as well. It is safe to repeat: a live session ends up with exactly one file watch.
+   * A session without a ledger record has nothing to restore and is answered without a daemon query;
+   * an `unknown` liveness keeps the current state, so a failed lookup never wakes a retired session.
    */
   resume(id: string): Promise<"live" | "gone"> {
     return this.serial(async () => {
-      if (await this.liveness(id) === "gone") { if (this.agent(id)) await this.retire(id); return "gone"; }
       const a = this.agent(id);
-      if (a?.retiredAt) {
+      if (!a) return "live";
+      const state = await this.liveness(id);
+      if (state === "gone") { await this.retire(id); return "gone"; }
+      if (state === "live" && a.retiredAt) {
         const next = structuredClone(this.data!); delete next.agents[id]!.retiredAt;
         await this.save(next); this.emit(id);
       }

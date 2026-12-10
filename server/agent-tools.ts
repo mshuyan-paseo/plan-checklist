@@ -150,6 +150,11 @@ export function createPlanChecklistTools(
             event: "start",
             requestId: randomUUID(),
           });
+          // A start of a plan that a newer plan of this session replaced returns the newer plan's view;
+          // claiming success would tell the agent its old plan is shown while the panel shows another.
+          if (view.plan?.id !== identity.planId) {
+            throw new Error("该计划已被本会话的较新计划取代；如需重新展示，请传入 reset: true");
+          }
           return successResult({
             ok: true,
             event: "start",
@@ -194,6 +199,10 @@ export function createPlanChecklistTools(
           event: "complete",
           requestId: randomUUID(),
         });
+        // Same guard as start: completing a replaced plan must not claim the panel shows it.
+        if (view.plan?.id !== existing.identity.planId) {
+          throw new Error("该计划已被本会话的较新计划取代，面板展示的是较新计划；请对当前展示的计划操作");
+        }
         return successResult({
           ok: true,
           event: "complete",
