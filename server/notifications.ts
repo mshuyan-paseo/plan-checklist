@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -34,12 +34,45 @@ export async function boundedJson(path: string, limit = 16384): Promise<unknown>
   if (bytes.length > limit) throw new Error("通知记录过大");
   return JSON.parse(bytes.toString("utf8"));
 }
-/** Replaces a file with `text` in one step, so a reader never sees a partial write. */
-export async function atomicText(path: string, text: string): Promise<void> {
+/** Rename failures Windows reports while antivirus, an indexer or an editor briefly holds the target. */
+const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** Bounded short backoff (ms) between rename retries; the initial attempt plus one per entry. */
+const DEFAULT_RENAME_RETRY_DELAYS_MS = [25, 50, 100] as const;
+const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+/** Options let tests drive both platform branches and keep the backoff short; production uses the defaults. */
+export interface AtomicWriteOptions {
+  /** Defaults to `process.platform`; only `win32` retries a transient rename. */
+  platform?: NodeJS.Platform;
+  /** Backoff schedule overriding the default bounded retries. */
+  retryDelaysMs?: readonly number[];
+}
+/**
+ * Replaces a file with `text` in one step, so a reader never sees a partial write.
+ * A transient Windows rename failure is retried a bounded number of times with short backoff; if the
+ * write or the final rename still fails, the temporary file is removed so nothing is left in the user's
+ * project directory, and the original error is rethrown. The target is only touched by a successful rename.
+ */
+export async function atomicText(path: string, text: string, options: AtomicWriteOptions = {}): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const delays = options.retryDelaysMs ?? DEFAULT_RENAME_RETRY_DELAYS_MS;
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temporary, text, "utf8");
-  await rename(temporary, path);
+  let committed = false;
+  try {
+    await writeFile(temporary, text, "utf8");
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(temporary, path); committed = true; break; }
+      catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        const transient = platform === "win32" && code !== undefined && TRANSIENT_RENAME_CODES.has(code);
+        if (!transient || attempt >= delays.length) throw e;
+        await delay(delays[attempt]!);
+      }
+    }
+  } finally {
+    // Only clean up when the rename never committed; a committed temporary no longer exists under its old name.
+    if (!committed) await unlink(temporary).catch(() => {});
+  }
 }
 export async function atomicJson(path: string, value: unknown): Promise<void> {
   await atomicText(path, JSON.stringify(value));
@@ -245,12 +278,23 @@ export class NotificationService {
   }
   /** A closed session is watched again when it next runs a turn or a client opens its plan, through `resume`. */
   stop(id: string): void { this.watches.get(id)?.stop(); this.watches.delete(id); }
-  /** An archived session shows no plan: tell its subscribers, then stop serving them. */
-  archive(id: string): void {
+  /**
+   * An archived session shows no plan: tell its subscribers and stop its watch immediately, then mark it
+   * retired in the ledger so another session may take over its plan file. The ledger write goes through the
+   * serial queue (which loads the ledger first); a session without a record is left untouched, and a disposed
+   * service skips the write. Errors propagate to the caller, which logs them as a non-fatal warning.
+   */
+  archive(id: string): Promise<void> {
     this.stop(id);
     const subscribers = this.subscribers.get(id);
     this.subscribers.delete(id);
     for (const subscriber of subscribers ?? []) this.send(subscriber, hiddenView);
+    if (this.disposed) return Promise.resolve();
+    return this.serial(async () => {
+      if (this.disposed) return;
+      // Reuse `retire` to write `retiredAt` and drop the stale warning; never create a record for an unrelated session.
+      if (this.agent(id)) await this.retire(id);
+    });
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.subscribers.clear();

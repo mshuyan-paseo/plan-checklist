@@ -119,7 +119,7 @@ describe("plan view subscription", () => {
     try {
       const subscriber = subscribe(f.handlers, f.api, f.agentId);
       await expect.poll(() => subscriber.last()?.visible, { timeout: 4000 }).toBe(true);
-      await f.hooks.get("agent.archive.after")!({ agent: { id: f.agentId }, archivedAt: new Date().toISOString() });
+      await f.hooks.get("agent.archive.after")!({ agent: { id: f.agentId }, archivedAt: new Date().toISOString() }, { paseo: f.api });
       await expect.poll(() => subscriber.last()).toEqual({ card: null, plan: null, visible: false });
       const count = subscriber.push.mock.calls.length;
       await writeFile(f.planPath, "# 计划\n- [x] 第一步\n");

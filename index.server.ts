@@ -47,8 +47,14 @@ export function createPlanChecklistServer(server: PluginServerContext) {
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       await (await ensure(paseo)).control({ agentId: event.agent.id, action: "refresh" });
     }),
-    server.addHook("agent.archive.after", async (event) => {
-      service?.archive(event.agent.id);
+    server.addHook("agent.archive.after", async (event, { paseo }) => {
+      // The host does not wait for this hook. Ensure the service even on a cold start so an archived session
+      // is retired in the ledger; a failure here is non-fatal and must never surface as an uncaught rejection.
+      try {
+        await (await ensure(paseo)).archive(event.agent.id);
+      } catch (error) {
+        console.warn("[plan-checklist] 归档处置失败（非致命）：", error instanceof Error ? error.message : error);
+      }
     }),
     server.addHook("agent.close.after", async (event) => {
       service?.stop(event.agent.id);
