@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -19,6 +19,54 @@ function git(args, { input, env = process.env } = {}) {
     throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal).trim());
   }
   return result.stdout.trimEnd();
+}
+
+function runNpmScript(scriptName) {
+  const npmExecPath = process.env.npm_execpath;
+  let result;
+  if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
+    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else if (process.platform === 'win32') {
+    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else {
+    result = spawnSync('npm', ['run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  }
+  if (result.stdout) console.log(result.stdout);
+  if (result.stderr) console.error(result.stderr);
+  if (result.status !== 0) {
+    throw new Error(scriptName + ' failed with status ' + result.status);
+  }
+}
+
+function runWorkspaceChecks() {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
+  } catch (error) {
+    throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
+  }
+  const scripts = pkg.scripts ?? {};
+  if (scripts.typecheck) runNpmScript('typecheck');
+  if (scripts['build:check']) runNpmScript('build:check');
+  if (scripts.test) runNpmScript('test');
 }
 
 function requireObject(value, label) {
@@ -176,6 +224,7 @@ function release(input) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
+  runWorkspaceChecks();
   const tree = createTree(base, edits);
   const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
