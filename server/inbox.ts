@@ -20,6 +20,15 @@ export class NotificationInbox {
   private watcher?: ReturnType<typeof watch>;
   private fallbackTimer?: ReturnType<typeof setInterval>;
   private settle?: ReturnType<typeof setTimeout>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  /** Next backoff delay after a failed round: doubles per failure, capped, reset by a successful round. */
+  private retryDelay = SETTLE_MS;
+  /** True while a continuous failure streak is being retried; throttles logging to one line per streak. */
+  private failing = false;
+  /** Request/completion counters: each accepted scan() gets a ticket; a round covers the tickets issued before it started. */
+  private requests = 0;
+  private covered = 0;
+  private waiters: Array<{ ticket: number; resolve: () => void; reject: (error: unknown) => void }> = [];
   private stopped = false;
   constructor(private root: string, private service: NotificationService) {}
   async start(): Promise<void> {
@@ -34,35 +43,81 @@ export class NotificationInbox {
   }
   private settleScan(): void {
     clearTimeout(this.settle);
-    this.settle = setTimeout(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, SETTLE_MS);
+    // scan() reports failures itself (throttled per failure streak) and drives the backoff rescan;
+    // this catch only keeps the timer's rejection handled.
+    this.settle = setTimeout(() => { void this.scan().catch(() => {}); }, SETTLE_MS);
   }
   /** Keeps the skill transport working where directory events are unavailable, at the cost of a slow scan. */
   private fallback(error: unknown): void {
     this.watcher?.close(); this.watcher = undefined;
     if (this.stopped || this.fallbackTimer) return;
     console.error("[plan-checklist] 无法监听通知目录，改为定时扫描：", error instanceof Error ? error.message : String(error));
-    this.fallbackTimer = setInterval(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, FALLBACK_INTERVAL_MS);
+    this.fallbackTimer = setInterval(() => { void this.scan().catch(() => {}); }, FALLBACK_INTERVAL_MS);
     this.fallbackTimer.unref();
   }
   /**
-   * Scans the inbox, coalescing concurrent requests without losing any: a request that arrives while
-   * a scan is in flight marks the loop to run again and waits for the round that covers its own event,
-   * so a notification written mid-scan is answered without waiting for the next one to arrive.
+   * Scans the inbox, coalescing concurrent requests without losing any and without cascading rounds:
+   * a request that arrives while a scan is in flight marks the loop to run again and waits for the
+   * round that covers its own ticket, never starting a scan itself. A failed round is an explicit
+   * event: it is reported to its caller (one log line per failure streak) and drives bounded-backoff
+   * rescans until a round succeeds or the inbox is disposed, so a transient filesystem error never
+   * strands a notification until the next one arrives.
    */
   scan(): Promise<void> {
     if (this.stopped) return Promise.resolve();
+    const ticket = ++this.requests;
     if (this.scanning) {
       this.rerun = true;
-      return this.scanning.then(() => this.scan());
+      return new Promise<void>((resolve, reject) => { this.waiters.push({ ticket, resolve, reject }); });
     }
+    // A fresh scan supersedes any pending backoff rescan; the backoff state survives until success.
+    clearTimeout(this.retryTimer); this.retryTimer = undefined;
     const run = async (): Promise<void> => {
-      do {
-        this.rerun = false;
-        await this.drain();
-      } while (this.rerun && !this.stopped);
+      try {
+        do {
+          this.rerun = false;
+          const coverUpTo = this.requests;
+          try {
+            await this.drain();
+          } catch (error) {
+            this.covered = coverUpTo; this.settleWaiters(error);
+            throw error;
+          }
+          this.covered = coverUpTo; this.settleWaiters();
+          if (this.failing) {
+            this.failing = false; this.retryDelay = SETTLE_MS;
+            console.log("[plan-checklist] inbox: 扫描已恢复");
+          }
+        } while (this.rerun && !this.stopped);
+      } catch (error) {
+        if (!this.failing) { this.failing = true; console.error("[plan-checklist] inbox:", String(error)); }
+        this.scheduleRetry();
+        throw error;
+      }
     };
     this.scanning = run().finally(() => { this.scanning = undefined; });
     return this.scanning;
+  }
+  /** Answers the coalesced requests whose covering round has settled; later tickets keep waiting. */
+  private settleWaiters(error?: unknown): void {
+    const remaining: Array<{ ticket: number; resolve: () => void; reject: (error: unknown) => void }> = [];
+    for (const waiter of this.waiters) {
+      if (waiter.ticket > this.covered) { remaining.push(waiter); continue; }
+      if (error === undefined) waiter.resolve(); else waiter.reject(error);
+    }
+    this.waiters = remaining;
+  }
+  /** Bounded backoff rescan after a failed round: SETTLE_MS doubling up to FALLBACK_INTERVAL_MS. */
+  private scheduleRetry(): void {
+    if (this.stopped || this.retryTimer) return;
+    const delay = this.retryDelay;
+    this.retryDelay = Math.min(this.retryDelay * 2, FALLBACK_INTERVAL_MS);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (this.stopped) return;
+      void this.scan().catch(() => {}); // failure reporting is throttled inside scan()
+    }, delay);
+    this.retryTimer.unref();
   }
   private async drain(): Promise<void> {
     const files = await readdir(join(this.root, "inbox"));
@@ -96,9 +151,13 @@ export class NotificationInbox {
   }
   async dispose(): Promise<void> {
     this.stopped = true;
-    clearTimeout(this.settle); clearInterval(this.fallbackTimer); this.watcher?.close();
+    clearTimeout(this.settle); clearInterval(this.fallbackTimer); clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.watcher?.close();
     // Wait for the in-flight scan to settle. Its failure belongs to whoever started it (start()'s
     // caller or the logged timer paths); disposal must not inherit it and skip the rest of shutdown.
     await this.scanning?.catch(() => {});
+    // No later round will ever cover the remaining tickets; answer them like any scan after disposal.
+    this.covered = this.requests; this.settleWaiters();
   }
 }

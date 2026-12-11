@@ -101,7 +101,8 @@ describe("shutdown releases every resource on every exit (fix-r4 C4)", () => {
 
       await expect(stopped).resolves.toBeUndefined();
       expect(vi.mocked(fs.unwatchFile)).toHaveBeenCalledWith(f.planPath, expect.any(Function));
-      // The scan failure is still reported by the path that owns it (the settle timer's catch).
+      // The scan failure is still reported with the inbox's own log prefix (now the throttled
+      // failure log inside scan(), which also drives the backoff rescan; disposal cancels it).
       expect(error.mock.calls.some(([first]) => String(first).includes("[plan-checklist] inbox:"))).toBe(true);
     } finally { error.mockRestore(); await f.dispose(); }
   }, 15000);
