@@ -23,7 +23,8 @@ export function createPlanChecklistServer(server: PluginServerContext) {
         // A start that failed is not picked up again half-done. Nothing here rewrites the ledger, so a damaged
         // file stays as it is until it is repaired, and the next call starts over.
         if (service === created) { service = undefined; inbox = undefined; starting = undefined; }
-        await createdInbox.dispose(); await created.dispose();
+        // Both halves are released on every failure exit; one dispose failing must not skip the other.
+        try { await createdInbox.dispose(); } finally { await created.dispose(); }
         throw error;
       });
     }
@@ -78,8 +79,8 @@ export function createPlanChecklistServer(server: PluginServerContext) {
     disposed = true;
     for (const unhook of unhooks) unhook();
     await starting?.catch(() => {});
-    await inbox?.dispose();
-    await service?.dispose();
+    // Every shutdown exit releases both halves, even if one dispose rejects.
+    try { await inbox?.dispose(); } finally { await service?.dispose(); }
   };
 }
 

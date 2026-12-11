@@ -16,6 +16,7 @@ const FALLBACK_INTERVAL_MS = 1000;
 export class NotificationInbox {
   private done = new Set<string>();
   private scanning?: Promise<void>;
+  private rerun = false;
   private watcher?: ReturnType<typeof watch>;
   private fallbackTimer?: ReturnType<typeof setInterval>;
   private settle?: ReturnType<typeof setTimeout>;
@@ -43,7 +44,26 @@ export class NotificationInbox {
     this.fallbackTimer = setInterval(() => { void this.scan().catch(e => console.error("[plan-checklist] inbox:", String(e))); }, FALLBACK_INTERVAL_MS);
     this.fallbackTimer.unref();
   }
-  scan(): Promise<void> { return this.scanning ??= this.drain().finally(() => { this.scanning = undefined; }); }
+  /**
+   * Scans the inbox, coalescing concurrent requests without losing any: a request that arrives while
+   * a scan is in flight marks the loop to run again and waits for the round that covers its own event,
+   * so a notification written mid-scan is answered without waiting for the next one to arrive.
+   */
+  scan(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.scanning) {
+      this.rerun = true;
+      return this.scanning.then(() => this.scan());
+    }
+    const run = async (): Promise<void> => {
+      do {
+        this.rerun = false;
+        await this.drain();
+      } while (this.rerun && !this.stopped);
+    };
+    this.scanning = run().finally(() => { this.scanning = undefined; });
+    return this.scanning;
+  }
   private async drain(): Promise<void> {
     const files = await readdir(join(this.root, "inbox"));
     const pending: Array<{ file: string; message: ReturnType<typeof notificationSchema.parse> }> = [];
@@ -77,6 +97,8 @@ export class NotificationInbox {
   async dispose(): Promise<void> {
     this.stopped = true;
     clearTimeout(this.settle); clearInterval(this.fallbackTimer); this.watcher?.close();
-    await this.scanning;
+    // Wait for the in-flight scan to settle. Its failure belongs to whoever started it (start()'s
+    // caller or the logged timer paths); disposal must not inherit it and skip the rest of shutdown.
+    await this.scanning?.catch(() => {});
   }
 }
