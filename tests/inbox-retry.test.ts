@@ -272,3 +272,155 @@ describe("inbox scan failure recovery and round coalescing (fix-r4 rework, C1/C6
     }
   }, 15000);
 });
+
+// fix-r4 review hardening: the settlement primitive must end a scan synchronously with the loop
+// exit (no microtask window stranding a ticket registered from a settled waiter's continuation),
+// the recovery line must not fire for a dispose-truncated streak, waiter settlement must use an
+// explicit outcome instead of an undefined sentinel, and the backoff reset after success (I4.6)
+// needs a deterministic assertion.
+describe("scan settlement hardening (fix-r4 review)", () => {
+  const settlesWithin = (p: Promise<void>, ms: number) => Promise.race([
+    p.then(() => true),
+    new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms)),
+  ]);
+
+  it("a scan issued from a waiter's resolve continuation settles and is covered by one round", async () => {
+    const f = await setup("plan-inbox-continuation-");
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    readdirMock().mockImplementationOnce((async (p: unknown) => { entered(); await gate; return real.readdir(p as string); }) as unknown as typeof fsp.readdir);
+    try {
+      const first = f.inbox.scan();
+      await enteredP; // round one is parked inside readdir
+      const joiner = f.inbox.scan(); // covered by round two
+      let followUp: Promise<void> | undefined;
+      const continued = joiner.then(() => { followUp = f.inbox.scan(); }); // synchronous in the resolve continuation
+      release();
+      await first;
+      await continued;
+      expect(followUp).toBeDefined();
+      // The continuation's ticket must be covered by a fresh round, never stranded by a stale scanning.
+      expect(await settlesWithin(followUp!, 2000)).toBe(true);
+      expect(f.inboxReads()).toBe(3); // round one + covering round + the continuation's own round
+    } finally { await f.dispose(); }
+  }, 15000);
+
+  it("a scan issued immediately after awaiting a joined scan settles and is covered by one round", async () => {
+    const f = await setup("plan-inbox-await-join-");
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    readdirMock().mockImplementationOnce((async (p: unknown) => { entered(); await gate; return real.readdir(p as string); }) as unknown as typeof fsp.readdir);
+    const a = await registerPlan(f.project, "agent-a");
+    try {
+      const idA = randomUUID();
+      await writeNotification(f.root, a, idA);
+      const first = f.inbox.scan();
+      await enteredP;
+      const joiner = f.inbox.scan();
+      release();
+      await joiner; // resumes as a settled waiter; the next call is synchronous in this continuation
+      const next = f.inbox.scan();
+      expect(await settlesWithin(next, 2000)).toBe(true);
+      expect(await receipt(f.root, idA)).toMatchObject({ ok: true });
+      expect(notifyCount(f.notifySpy, idA)).toBe(1);
+      expect(f.inboxReads()).toBe(3);
+      await first;
+    } finally { await f.dispose(); }
+  }, 15000);
+
+  it("dispose during an in-flight retry round does not log a recovery", async () => {
+    const f = await setup("plan-inbox-dispose-streak-");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      readdirMock().mockImplementationOnce(async () => { throw errno("EACCES"); });
+      await expect(f.inbox.scan()).rejects.toThrow(/EACCES/); // streak opens; a retry is scheduled at SETTLE_MS
+      // Arm the retry round to park inside readdir until released — no timing guess involved.
+      readdirMock().mockImplementationOnce((async (p: unknown) => { entered(); await gate; return real.readdir(p as string); }) as unknown as typeof fsp.readdir);
+      await enteredP; // the retry round is in flight
+      const disposed = f.inbox.dispose(); // stopped set while the retry round is parked
+      release(); // the round now succeeds, but the plugin is stopping
+      await expect(disposed).resolves.toBeUndefined();
+      expect(failureLines(error)).toBe(1);
+      expect(recoveryLines(log)).toBe(0); // no "recovered" line for a dispose-truncated streak
+    } finally {
+      error.mockRestore(); log.mockRestore();
+      await f.dispose();
+    }
+  }, 15000);
+
+  it("a round rejected with undefined still rejects the waiters it covers", async () => {
+    const f = await setup("plan-inbox-undefined-");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      readdirMock().mockImplementationOnce((async (p: unknown) => { entered(); await gate; return real.readdir(p as string); }) as unknown as typeof fsp.readdir);
+      const first = f.inbox.scan();
+      first.catch(() => {});
+      await enteredP; // round one parked
+      // Round two — the joiner's covering round — rejects with undefined, not an Error.
+      readdirMock().mockImplementationOnce((async () => { throw undefined; }) as unknown as typeof fsp.readdir);
+      const joiner = f.inbox.scan();
+      joiner.catch(() => {});
+      release();
+      await expect(first).rejects.toBeUndefined();
+      await expect(joiner).rejects.toBeUndefined(); // must not be resolved as if the round had succeeded
+    } finally {
+      error.mockRestore(); log.mockRestore();
+      await f.dispose();
+    }
+  }, 15000);
+
+  it("a successful round resets the backoff delay to SETTLE_MS (I4.6)", async () => {
+    const f = await setup("plan-inbox-backoff-reset-");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const stamps: number[] = [];
+    let failing = true;
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    readdirMock().mockImplementation((async (p: unknown) => {
+      if (String(p) === join(f.root, "inbox")) {
+        stamps.push(Date.now());
+        if (failing) throw errno("EACCES");
+      }
+      return real.readdir(p as string);
+    }) as unknown as typeof fsp.readdir);
+    try {
+      const scanP = f.inbox.scan();
+      scanP.catch(() => {});
+      // Four failed attempts schedule the next retry 600ms out (75 -> 150 -> 300 -> 600).
+      await expect.poll(() => stamps.length, { timeout: 6000 }).toBeGreaterThanOrEqual(4);
+      expect(stamps[3]! - stamps[2]!).toBeGreaterThanOrEqual(150); // the backoff really grew
+      failing = false;
+      await expect.poll(() => recoveryLines(log), { timeout: 6000 }).toBe(1); // the grown-delay retry succeeds
+      // A new streak must start over at ~SETTLE_MS, not at the grown 1000ms cap.
+      failing = true;
+      const before = stamps.length;
+      await expect(f.inbox.scan()).rejects.toThrow(/EACCES/);
+      await expect.poll(() => stamps.length, { timeout: 6000 }).toBeGreaterThanOrEqual(before + 2);
+      const resetGap = stamps[before + 1]! - stamps[before]!;
+      expect(resetGap).toBeGreaterThanOrEqual(50);
+      expect(resetGap).toBeLessThanOrEqual(400); // ~75ms reset, far below the 1000ms without reset
+    } finally {
+      failing = false;
+      error.mockRestore(); log.mockRestore();
+      await f.dispose();
+    }
+  }, 20000);
+});

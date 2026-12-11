@@ -61,7 +61,8 @@ export class NotificationInbox {
    * round that covers its own ticket, never starting a scan itself. A failed round is an explicit
    * event: it is reported to its caller (one log line per failure streak) and drives bounded-backoff
    * rescans until a round succeeds or the inbox is disposed, so a transient filesystem error never
-   * strands a notification until the next one arrives.
+   * strands a notification until the next one arrives. The scan ends synchronously with the loop
+   * exit, so a continuation calling scan() right after a settlement always starts a fresh round.
    */
   scan(): Promise<void> {
     if (this.stopped) return Promise.resolve();
@@ -80,30 +81,37 @@ export class NotificationInbox {
           try {
             await this.drain();
           } catch (error) {
-            this.covered = coverUpTo; this.settleWaiters(error);
+            this.covered = coverUpTo;
+            this.settleWaiters({ ok: false, error });
+            if (!this.failing) { this.failing = true; console.error("[plan-checklist] inbox:", String(error)); }
+            this.scheduleRetry();
+            // Tickets that arrived during the failed round stay for the retry round (or dispose).
             throw error;
           }
-          this.covered = coverUpTo; this.settleWaiters();
-          if (this.failing) {
+          this.covered = coverUpTo;
+          this.settleWaiters({ ok: true });
+          // A dispose-truncated streak is not a recovery: only log while still running.
+          if (this.failing && !this.stopped) {
             this.failing = false; this.retryDelay = SETTLE_MS;
             console.log("[plan-checklist] inbox: 扫描已恢复");
           }
-        } while (this.rerun && !this.stopped);
-      } catch (error) {
-        if (!this.failing) { this.failing = true; console.error("[plan-checklist] inbox:", String(error)); }
-        this.scheduleRetry();
-        throw error;
+        } while (!this.stopped && (this.rerun || this.waiters.some(w => w.ticket > this.covered)));
+      } finally {
+        // Clear in the same synchronous segment as the loop exit, before any reaction microtask:
+        // a settled waiter's continuation (or a caller resuming after `await scan()`) must never
+        // see a stale scanning and register a ticket that no round would cover.
+        this.scanning = undefined;
       }
     };
-    this.scanning = run().finally(() => { this.scanning = undefined; });
+    this.scanning = run();
     return this.scanning;
   }
   /** Answers the coalesced requests whose covering round has settled; later tickets keep waiting. */
-  private settleWaiters(error?: unknown): void {
+  private settleWaiters(outcome: { ok: true } | { ok: false; error: unknown }): void {
     const remaining: Array<{ ticket: number; resolve: () => void; reject: (error: unknown) => void }> = [];
     for (const waiter of this.waiters) {
       if (waiter.ticket > this.covered) { remaining.push(waiter); continue; }
-      if (error === undefined) waiter.resolve(); else waiter.reject(error);
+      if (outcome.ok) waiter.resolve(); else waiter.reject(outcome.error);
     }
     this.waiters = remaining;
   }
@@ -158,6 +166,6 @@ export class NotificationInbox {
     // caller or the logged timer paths); disposal must not inherit it and skip the rest of shutdown.
     await this.scanning?.catch(() => {});
     // No later round will ever cover the remaining tickets; answer them like any scan after disposal.
-    this.covered = this.requests; this.settleWaiters();
+    this.covered = this.requests; this.settleWaiters({ ok: true });
   }
 }
