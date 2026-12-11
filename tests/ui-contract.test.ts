@@ -5,14 +5,14 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { checkUiContract } from "../scripts/check-ui-contract.mjs";
 
 /**
- * COMMON-R6 §3.2.4 / §5.4 unit coverage for the host-settings UI layout contract gate (canonical
- * v2 implementation, reused verbatim; runner adapted to vitest). Required scenarios: ① real
- * plugin source is U1-U5 clean; ② one violating fixture per rule U1-U5 is caught with the exact
- * line (U5: multi-element Fragments in SettingsCard child slots, and component roots returning
- * multi-row Fragments); ③ compliant compositions (SettingsCard > Fragment > single conditional
- * SettingsSwitch, .map(() => <SettingsRow key/>) directly in the card, one conditional per row,
- * keyed arrays, component root-returning a single SettingsAction or a whole SettingsCard,
- * SidebarRow trailing) produce no false positives.
+ * COMMON-R6 §6 / canonical-v3 unit coverage for the static host-settings UI contract gate
+ * (FAST HINT ONLY: U1/U3/U4/U5a; canonical v3 implementation reused verbatim; runner adapted
+ * to vitest). The U2 ancestor heuristic and the U5b component-root rule were removed in v3 —
+ * structural correctness is proven by scripts/ui-structure runtime tests in applicable repos;
+ * this repo is N/A for G2 (its client code uses no host settings components). Scenarios:
+ * ① real source clean; ② U1/U3/U4/U5a violating fixtures caught with exact lines; ③ compliant
+ * compositions and the v3 removals produce no static violations; local-module reachability /
+ * server-only isolation.
  */
 
 function makeFixture(files: Record<string, string>): string {
@@ -35,8 +35,8 @@ function lineOf(source: string, marker: string): number {
   return index + 1;
 }
 
-describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
-  it("① real plan-checklist client source is U1-U5 clean", () => {
+describe("ui-contract gate (COMMON-R6 §6, canonical-v3 fast hint)", () => {
+  it("① real plan-checklist client source is U1/U3/U4/U5a clean (v3 fast hint)", () => {
     const result = checkUiContract();
     expect(result.violations).toEqual([]);
     expect(result.scanned.length).toBeGreaterThanOrEqual(3);
@@ -64,34 +64,6 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     expect(violation.rule).toBe("U1");
     expect(violation.line).toBe(lineOf(source, "trailing="));
     expect(violation.file.endsWith("index.client.tsx")).toBe(true);
-  });
-
-  it("② U2 — row components embedded in View/Pressable are caught with exact lines", () => {
-    const source = [
-      'import { Pressable, View } from "react-native";',
-      'import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";',
-      "export default function Fixture() {",
-      "  return (",
-      "    <SettingsCard>",
-      "      <View>",
-      '        <SettingsSwitch label="inline" value={true} onValueChange={() => {}} />',
-      "      </View>",
-      "      <Pressable onPress={() => {}}>",
-      '        <SettingsSwitch label="pressable" value={false} onValueChange={() => {}} />',
-      "      </Pressable>",
-      "    </SettingsCard>",
-      "  );",
-      "}",
-      "",
-    ].join("\n");
-    const dir = makeFixture({ "index.client.tsx": source });
-    const result = checkUiContract(dir);
-    expect(result.violations).toHaveLength(2);
-    expect(result.violations.every((v) => v.rule === "U2")).toBe(true);
-    expect(result.violations.map((v) => v.line)).toEqual([
-      lineOf(source, 'label="inline"'),
-      lineOf(source, 'label="pressable"'),
-    ]);
   });
 
   it("② U3 — empty and whitespace-only labels are caught with exact lines", () => {
@@ -139,8 +111,8 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     ].join("\n");
     const dir = makeFixture({ "index.client.tsx": source });
     const result = checkUiContract(dir);
-    // The inner card nests (U4). The inner SettingsRow sits in a SettingsCard, so U2 stays quiet;
-    // the outer card's direct View child is not a row component, so only one violation is expected.
+    // v3 keeps U4 (same-file JSX nesting). The inner row's position is no longer statically
+    // judged (U2 removed); only the nested card is reported.
     expect(result.violations).toHaveLength(1);
     expect(result.violations[0]!.rule).toBe("U4");
     const innerCardLine = source
@@ -151,7 +123,7 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     expect(result.violations[0]!.line).toBe(innerCardLine);
   });
 
-  it("② U5 — {cond && <>two rows</>} in a SettingsCard child slot is caught with its exact line", () => {
+  it("② U5a — {cond && <>two rows</>} in a SettingsCard child slot is caught with its exact line", () => {
     const source = [
       'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
       "export default function Fixture({ cond }: { cond: boolean }) {",
@@ -178,7 +150,7 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     expect(violation.message).toMatch(/Fragment/);
   });
 
-  it("② U5 — a .map callback returning <Fragment key> with two rows is caught with its exact line", () => {
+  it("② U5a — a .map callback returning <Fragment key> with two rows is caught with its exact line", () => {
     const source = [
       'import { Fragment } from "react";',
       'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
@@ -206,8 +178,9 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     expect(violation.message).toMatch(/Fragment/);
   });
 
-  it("② U5 — a component root-returning a Fragment with two settings rows is caught with its exact line", () => {
+  it("v3 scope — the removed U2 heuristic and U5b component-root rule stay statically silent", () => {
     const source = [
+      'import { View } from "react-native";',
       'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
       "function TwoRows() {",
       "  return (",
@@ -220,6 +193,9 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
       "export default function Fixture() {",
       "  return (",
       "    <SettingsCard>",
+      "      <View>",
+      '        <SettingsRow label="embedded" />',
+      "      </View>",
       "      <TwoRows />",
       "    </SettingsCard>",
       "  );",
@@ -227,42 +203,10 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
       "",
     ].join("\n");
     const dir = makeFixture({ "index.client.tsx": source });
-    const result = checkUiContract(dir);
-    // The call site <TwoRows/> is ONE card child (not a Fragment), so only the component's root
-    // return is reported (U5b); the rows inside keep U2 quiet via the return-context exemption.
-    expect(result.violations).toHaveLength(1);
-    const violation = result.violations[0]!;
-    expect(violation.rule).toBe("U5");
-    expect(violation.line).toBe(lineOf(source, "<>"));
-    expect(violation.file.endsWith("index.client.tsx")).toBe(true);
-    expect(violation.message).toMatch(/TwoRows/);
-  });
-
-  it("② U5 — a concise-arrow component returning <>{items.map(...)}</> is caught with its exact line", () => {
-    const source = [
-      'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
-      "const ConditionalRows = ({ items }: { items: string[] }) => (",
-      "  <>",
-      '    {items.map((item) => <SettingsRow key={item} label={item} />)}',
-      "  </>",
-      ");",
-      "export default function Fixture() {",
-      "  return (",
-      "    <SettingsCard>",
-      '      <ConditionalRows items={["a", "b"]} />',
-      "    </SettingsCard>",
-      "  );",
-      "}",
-      "",
-    ].join("\n");
-    const dir = makeFixture({ "index.client.tsx": source });
-    const result = checkUiContract(dir);
-    expect(result.violations).toHaveLength(1);
-    const violation = result.violations[0]!;
-    expect(violation.rule).toBe("U5");
-    expect(violation.line).toBe(lineOf(source, "<>"));
-    expect(violation.file.endsWith("index.client.tsx")).toBe(true);
-    expect(violation.message).toMatch(/ConditionalRows/);
+    // Under v2 this fixture produced U2 (row inside View) + U5b (TwoRows root fragment). v3
+    // removed both static rules (runtime G2 covers the harmful call-site-dependent cases), so
+    // the fast hint must report nothing here. Pins the v3 contract against accidental re-adds.
+    expect(checkUiContract(dir).violations).toEqual([]);
   });
 
   it("③ compliant compositions produce no false positives", () => {
@@ -306,15 +250,19 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
     expect(checkUiContract(dir).violations).toEqual([]);
   });
 
-  it("rows reachable through local modules are scanned; server-only files are not", () => {
+  it("violations reachable through local modules are scanned; server-only files are not", () => {
     const screen = [
-      'import { View } from "react-native";',
-      'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
-      "export function Screen() {",
+      'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+      "export function Screen({ cond }: { cond: boolean }) {",
       "  return (",
-      "    <View>",
-      '      <SettingsRow label="nested" />',
-      "    </View>",
+      "    <SettingsCard>",
+      "      {cond && (",
+      "        <>",
+      '          <SettingsRow label="a" />',
+      '          <SettingsRow label="b" />',
+      "        </>",
+      "      )}",
+      "    </SettingsCard>",
       "  );",
       "}",
       "",
@@ -323,13 +271,13 @@ describe("ui-contract gate (COMMON-R6 §3.2.4)", () => {
       "index.client.tsx": 'import { Screen } from "./screen";\nexport default Screen;\n',
       "screen.tsx": screen,
       // A server-only file with the same violation must NOT be scanned by the UI gate.
-      "index.server.ts": 'import { View } from "react-native";\nexport const x = View;\n',
+      "index.server.tsx": screen,
     });
     const result = checkUiContract(dir);
     expect(result.violations).toHaveLength(1);
-    expect(result.violations[0]!.rule).toBe("U2");
+    expect(result.violations[0]!.rule).toBe("U5");
     expect(result.violations[0]!.file.endsWith("screen.tsx")).toBe(true);
-    expect(result.violations[0]!.line).toBe(lineOf(screen, 'label="nested"'));
-    expect(result.scanned.some((file) => file.endsWith("index.server.ts"))).toBe(false);
+    expect(result.violations[0]!.line).toBe(lineOf(screen, "<>"));
+    expect(result.scanned.some((file) => file.endsWith("index.server.tsx"))).toBe(false);
   });
 });

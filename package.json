@@ -14,7 +14,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build:check": "node scripts/check-import-boundary.mjs && node scripts/check-ui-contract.mjs",
+    "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
     "test": "vitest run"
   },
   "devDependencies": {
